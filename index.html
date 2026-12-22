@@ -26,6 +26,9 @@ main{max-width:1200px;margin:auto;padding:16px}
 .v b{display:block;margin:8px 0 2px}
 .v span,#msg{color:var(--mute);font-size:14px}
 :focus-visible{outline:3px solid var(--acc);outline-offset:2px}
+nav{display:flex;gap:8px;flex-wrap:wrap;width:100%}
+#player.tall iframe{display:block;aspect-ratio:9/16;height:70vh;max-width:100%;margin:auto}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:8px}
 </style>
 </head>
 <body>
@@ -39,6 +42,7 @@ main{max-width:1200px;margin:auto;padding:16px}
     <option value="PL">Польша</option><option value="UA">Украина</option><option value="KZ">Казахстан</option><option value="RU">Россия</option><option value="US">США</option>
   </select>
   <button id="keyBtn">Ключ API</button>
+  <nav><button id="fast">Мигом</button><button id="subs">Свои студии</button><button id="liked">Искры</button></nav>
 </header>
 <main>
   <form id="keyForm" hidden style="margin-bottom:16px">
@@ -56,51 +60,104 @@ try{key=localStorage.getItem('rilmKey')||'';$('region').value=localStorage.getIt
 
 const decode=s=>new DOMParser().parseFromString(s,'text/html').documentElement.textContent;
 
-function play(id){
+const read=k=>{try{return JSON.parse(localStorage.getItem(k))||[]}catch(e){return[]}};
+const likes=read('rilmLikes'), follows=read('rilmSubs');
+let shorts=false, list=[];
+const save=()=>{try{localStorage.setItem('rilmLikes',JSON.stringify(likes));localStorage.setItem('rilmSubs',JSON.stringify(follows))}catch(e){}};
+function btn(text,fn){const b=document.createElement('button');b.textContent=text;b.onclick=fn;return b}
+function toggle(arr,item){const i=arr.findIndex(x=>x.id===item.id);if(i<0)arr.unshift(item);else arr.splice(i,1);save()}
+
+async function api(path,params){
+  const r=await fetch('https://www.googleapis.com/youtube/v3/'+path+'?'+new URLSearchParams({...params,key}));
+  const d=await r.json();
+  if(!r.ok)throw new Error(d.error.message);
+  return d.items||[];
+}
+const card=(id,s)=>({id,title:decode(s.title||'Видео'),img:s.thumbnails?.medium?.url||'https://i.ytimg.com/vi/'+id+'/mqdefault.jpg',ch:s.channelTitle||'',chId:s.videoOwnerChannelId||s.channelId||''});
+
+function play(v){
   const f=document.createElement('iframe');
-  f.src='https://www.youtube.com/embed/'+id+'?autoplay=1';
+  f.src='https://www.youtube.com/embed/'+v.id+'?autoplay=1&playsinline=1';
   f.allow='autoplay; encrypted-media; fullscreen; picture-in-picture';
+  f.allowFullscreen=true;
   f.referrerPolicy='strict-origin-when-cross-origin';
-  f.title='Видео';
-  $('player').replaceChildren(f);
+  f.title=v.title;
+  const bar=document.createElement('div');bar.className='bar';
+  const has=()=>likes.some(x=>x.id===v.id)?'Искра стоит':'Поставить искру';
+  const like=btn(has(),()=>{toggle(likes,v);like.textContent=has()});
+  bar.append(like);
+  if(v.chId)bar.append(btn('Студия: '+v.ch,()=>studio(v.chId)));
+  if(shorts)bar.append(btn('Дальше',()=>play(list[(list.findIndex(x=>x.id===v.id)+1)%list.length])));
+  $('player').className=shorts?'tall':'';
+  $('player').replaceChildren(f,bar);
   scrollTo({top:0,behavior:'smooth'});
 }
 
-async function load(q){
-  $('grid').replaceChildren();
-  if(!key){
-    $('keyForm').hidden=false;
-    $('msg').textContent='Для поиска и ленты нужен ключ API. Без него можно вставить ссылку на видео в поиск.';
-    return;
-  }
-  $('msg').textContent='Загрузка…';
-  const p=new URLSearchParams({part:'snippet',maxResults:24,key,regionCode:$('region').value});
-  if(q){p.set('type','video');p.set('videoEmbeddable','true');p.set('q',q)}
-  else p.set('chart','mostPopular');
-  try{
-    const r=await fetch('https://www.googleapis.com/youtube/v3/'+(q?'search':'videos')+'?'+p);
-    const d=await r.json();
-    if(!r.ok)throw new Error(d.error.message);
-    $('msg').textContent=d.items.length?'':'Ничего не найдено. Попробуйте другой запрос.';
-    d.items.forEach(v=>{
-      const id=q?v.id.videoId:v.id, s=v.snippet;
-      const b=document.createElement('button');b.className='v';
-      const img=document.createElement('img');img.src=s.thumbnails.medium.url;img.alt='';
-      const t=document.createElement('b');t.textContent=decode(s.title);
-      const c=document.createElement('span');c.textContent=s.channelTitle;
-      b.append(img,t,c);b.onclick=()=>play(id);
-      $('grid').append(b);
-    });
-  }catch(e){
-    $('msg').textContent='Не удалось загрузить. Проверьте ключ и лимит API. Ответ: '+decode(e.message);
-  }
+function show(items,empty){
+  list=items;
+  $('msg').textContent=items.length?'':empty;
+  $('grid').replaceChildren(...items.map(v=>{
+    const b=btn('',()=>play(v));b.className='v';
+    const img=document.createElement('img');img.src=v.img;img.alt='';
+    const t=document.createElement('b');t.textContent=v.title;
+    const c=document.createElement('span');c.textContent=v.ch;
+    b.append(img,t,c);return b;
+  }));
 }
+
+function reset(){$('grid').replaceChildren();$('player').replaceChildren();shorts=false}
+async function run(fn){
+  if(!key){$('keyForm').hidden=false;$('msg').textContent='Нужен ключ API. Без него можно вставить ссылку на видео.';return}
+  $('msg').textContent='Загрузка…';
+  try{await fn()}catch(e){$('msg').textContent='Не удалось загрузить. Ответ: '+decode(e.message)}
+}
+
+function load(q){
+  reset();
+  run(async()=>{
+    const p={part:'snippet',maxResults:24,regionCode:$('region').value};
+    const items=q?await api('search',{...p,type:'video',videoEmbeddable:true,q}):await api('videos',{...p,chart:'mostPopular'});
+    show(items.map(v=>card(q?v.id.videoId:v.id,v.snippet)),'Ничего не найдено.');
+  });
+}
+
+function studio(id){
+  reset();
+  run(async()=>{
+    const [c]=await api('channels',{part:'snippet,statistics,contentDetails',id});
+    const name=decode(c.snippet.title);
+    const head=document.createElement('h2');head.textContent=name;
+    const n=c.statistics.hiddenSubscriberCount?'скрыто':Number(c.statistics.subscriberCount).toLocaleString('ru');
+    const info=document.createElement('p');info.textContent='Подписчиков на YouTube: '+n;
+    const has=()=>follows.some(x=>x.id===id)?'Вы в своих':'Стать своим';
+    const sub=btn(has(),()=>{toggle(follows,{id,name});sub.textContent=has()});
+    $('player').className='';
+    $('player').replaceChildren(head,info,sub);
+    const items=await api('playlistItems',{part:'snippet',maxResults:24,playlistId:c.contentDetails.relatedPlaylists.uploads});
+    show(items.map(v=>card(v.snippet.resourceId.videoId,v.snippet)),'Видео пока нет.');
+  });
+}
+
+$('fast').onclick=()=>{
+  reset();
+  run(async()=>{
+    const items=await api('search',{part:'snippet',maxResults:24,type:'video',videoDuration:'short',videoEmbeddable:true,q:'#shorts',regionCode:$('region').value});
+    show(items.map(v=>card(v.id.videoId,v.snippet)),'Коротких видео не нашлось.');
+    shorts=true;
+    if(list.length)play(list[0]);
+  });
+};
+$('liked').onclick=()=>{reset();show(likes,'Здесь появятся видео, которым вы поставите искру.')};
+$('subs').onclick=()=>{
+  reset();show([],follows.length?'':'Откройте видео, зайдите в студию и нажмите «Стать своим».');
+  $('grid').replaceChildren(...follows.map(c=>btn(c.name,()=>studio(c.id))));
+};
 
 $('search').onsubmit=e=>{
   e.preventDefault();
   const q=$('q').value.trim();
   const m=q.match(/(?:youtu\.be\/|[?&]v=|shorts\/|live\/|embed\/)([\w-]{11})/);
-  if(m)play(m[1]);else load(q);
+  if(m){shorts=q.includes('shorts/');play(card(m[1],{}))}else load(q);
 };
 $('keyBtn').onclick=()=>$('keyForm').hidden=!$('keyForm').hidden;
 $('keyForm').onsubmit=e=>{
@@ -113,7 +170,7 @@ $('region').onchange=()=>{
   try{localStorage.setItem('rilmRegion',$('region').value)}catch(x){}
   load();
 };
-$('home').onclick=()=>{$('q').value='';$('player').replaceChildren();load()};
+$('home').onclick=()=>{$('q').value='';load()};
 load();
 </script>
 </body>
